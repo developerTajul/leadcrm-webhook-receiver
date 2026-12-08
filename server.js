@@ -1,6 +1,8 @@
 require('dotenv').config();
 const express = require('express');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const cron = require('node-cron');
 const { BigQuery } = require('@google-cloud/bigquery');
 
@@ -14,17 +16,19 @@ const projectId = process.env.GCP_PROJECT_ID || 'smart-amplifier-145510';
 const datasetId = process.env.BQ_DATASET || 'crm_analytics';
 const tableId = process.env.BQ_TABLE || 'leads';
 
-// BigQuery কানেকশন (লাইভ সার্ভারে Env Variable এবং লোকালে gcp-key.json ব্যবহার করবে)
+// BigQuery কানেকশন: Render (Env), Local (gcp-key.json), এবং Cloud Run (IAM ADC) সাপোর্ট
 const bigqueryOptions = { projectId };
+const localKeyPath = path.join(__dirname, 'gcp-key.json');
 
 if (process.env.GCP_CLIENT_EMAIL && process.env.GCP_PRIVATE_KEY) {
     bigqueryOptions.credentials = {
         client_email: process.env.GCP_CLIENT_EMAIL,
         private_key: process.env.GCP_PRIVATE_KEY.replace(/\\n/g, '\n')
     };
-} else {
-    bigqueryOptions.keyFilename = './gcp-key.json';
+} else if (fs.existsSync(localKeyPath)) {
+    bigqueryOptions.keyFilename = localKeyPath;
 }
+// উপরের দুটি না থাকলে Cloud Run-এর সংযুক্ত Service Account (ADC) স্বয়ংক্রিয়ভাবে ব্যবহৃত হবে
 
 const bigquery = new BigQuery(bigqueryOptions);
 
@@ -152,7 +156,7 @@ async function syncLeadsFromWordPress() {
 }
 
 /**
- * ৪. লাইভ সার্ভার স্ট্যাটাস চেক (পোর্টফোলিও লিংক ব্রাউজারে ওপেন করলে দেখাবে)
+ * ৪. লাইভ সার্ভার স্ট্যাটাস চেক
  */
 app.get('/', (req, res) => {
     res.status(200).json({
@@ -171,6 +175,10 @@ app.get('/', (req, res) => {
 app.post('/webhook', async (req, res) => {
     const signatureHeader = req.headers['x-ailgc-signature'] || '';
     const deliveryId = req.headers['x-ailgc-delivery'] || 'unknown';
+
+    if (!req.rawBody) {
+        return res.status(400).json({ error: 'Empty request body' });
+    }
 
     const expectedSignature = 'sha256=' + crypto
         .createHmac('sha256', WEBHOOK_SECRET)
@@ -234,5 +242,5 @@ cron.schedule('0 * * * *', async () => {
 });
 
 app.listen(PORT, () => {
-    console.log(`🚀 Lead CRM BigQuery Pipeline running on http://localhost:${PORT}`);
+    console.log(`🚀 Lead CRM BigQuery Pipeline running on port ${PORT}`);
 });
