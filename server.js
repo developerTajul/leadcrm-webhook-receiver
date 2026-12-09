@@ -4,11 +4,12 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const cron = require('node-cron');
+const cors = require('cors');
 const { BigQuery } = require('@google-cloud/bigquery');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || 'ailgc_secret_key_2026';
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
 const WP_EXPORT_URL = process.env.WP_EXPORT_URL;
 const WP_EXPORT_TOKEN = process.env.WP_EXPORT_TOKEN;
 
@@ -16,7 +17,11 @@ const projectId = process.env.GCP_PROJECT_ID || 'smart-amplifier-145510';
 const datasetId = process.env.BQ_DATASET || 'crm_analytics';
 const tableId = process.env.BQ_TABLE || 'leads';
 
-// BigQuery কানেকশন: Render (Env), Local (gcp-key.json), এবং Cloud Run (IAM ADC) সাপোর্ট
+if (!WEBHOOK_SECRET) {
+    console.warn('⚠️ [Security Warning] WEBHOOK_SECRET is not set in environment variables.');
+}
+
+// BigQuery authentication: supports Env vars (Render), local keyfile, and Cloud Run ADC
 const bigqueryOptions = { projectId };
 const localKeyPath = path.join(__dirname, 'gcp-key.json');
 
@@ -28,18 +33,25 @@ if (process.env.GCP_CLIENT_EMAIL && process.env.GCP_PRIVATE_KEY) {
 } else if (fs.existsSync(localKeyPath)) {
     bigqueryOptions.keyFilename = localKeyPath;
 }
-// উপরের দুটি না থাকলে Cloud Run-এর সংযুক্ত Service Account (ADC) স্বয়ংক্রিয়ভাবে ব্যবহৃত হবে
 
 const bigquery = new BigQuery(bigqueryOptions);
 
+// Parse JSON payloads while retaining raw body buffer for HMAC signature verification
 app.use(express.json({
     verify: (req, res, buf) => {
         req.rawBody = buf.toString('utf8');
     }
 }));
 
+// Enable CORS for the React Client Portal
+app.use(cors({
+    origin: process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : '*'
+}));
+
+let isSyncing = false;
+
 /**
- * ১. এক সিঙ্গেল MERGE কুয়েরিতে পুরো ব্যাচ BigQuery-তে Upsert করা (Streaming Buffer এড়িয়ে)
+ * 1. Atomic batch upsert into BigQuery via single MERGE statement (avoids streaming buffer locks)
  */
 async function upsertBatchToBigQuery(leadsBatch) {
     if (!leadsBatch || leadsBatch.length === 0) return 0;
@@ -81,7 +93,7 @@ async function upsertBatchToBigQuery(leadsBatch) {
 }
 
 /**
- * ২. BigQuery থেকে সর্বশেষ (updated_at, lead_id) High-Water Mark কার্সর বের করা
+ * 2. Retrieve the latest (updated_at, lead_id) high-water mark cursor from BigQuery
  */
 async function getLastSyncCursor() {
     const query = `
@@ -106,57 +118,67 @@ async function getLastSyncCursor() {
 }
 
 /**
- * ৩. WordPress থেকে Incremental ব্যাচ টেনে BigQuery-তে সিঙ্ক করার মূল ইঞ্জিন
+ * 3. Incremental cursor-based batch synchronization engine from WordPress to BigQuery
  */
 async function syncLeadsFromWordPress() {
+    if (isSyncing) {
+        console.log('⏳ [Sync Skipped] Another synchronization job is already in progress.');
+        return { skipped: true, reason: 'Sync already in progress' };
+    }
+
     if (!WP_EXPORT_URL || !WP_EXPORT_TOKEN) {
         throw new Error('WP_EXPORT_URL or WP_EXPORT_TOKEN is missing in environment variables');
     }
 
-    let cursor = await getLastSyncCursor();
-    let totalSynced = 0;
-    let hasMore = true;
+    isSyncing = true;
+    try {
+        let cursor = await getLastSyncCursor();
+        let totalSynced = 0;
+        let hasMore = true;
 
-    while (hasMore) {
-        const url = new URL(WP_EXPORT_URL);
-        url.searchParams.set('updated_since', cursor.updated_since);
-        url.searchParams.set('last_id', String(cursor.last_id));
-        url.searchParams.set('limit', '200');
+        while (hasMore) {
+            const url = new URL(WP_EXPORT_URL);
+            url.searchParams.set('updated_since', cursor.updated_since);
+            url.searchParams.set('last_id', String(cursor.last_id));
+            url.searchParams.set('limit', '200');
 
-        const response = await fetch(url.toString(), {
-            method: 'GET',
-            headers: {
-                'Authorization': `Bearer ${WP_EXPORT_TOKEN}`,
-                'Accept': 'application/json',
-                'Cache-Control': 'no-cache'
+            const response = await fetch(url.toString(), {
+                method: 'GET',
+                headers: {
+                    'Authorization': `Bearer ${WP_EXPORT_TOKEN}`,
+                    'Accept': 'application/json',
+                    'Cache-Control': 'no-cache'
+                }
+            });
+
+            if (!response.ok) {
+                const errText = await response.text();
+                throw new Error(`WordPress API Error (${response.status}): ${errText}`);
             }
-        });
 
-        if (!response.ok) {
-            const errText = await response.text();
-            throw new Error(`WordPress API Error (${response.status}): ${errText}`);
+            const payload = await response.json();
+            const leads = Array.isArray(payload.leads) ? payload.leads : [];
+
+            if (leads.length > 0) {
+                const mergedCount = await upsertBatchToBigQuery(leads);
+                totalSynced += mergedCount;
+            }
+
+            hasMore = Boolean(payload.has_more) && Boolean(payload.next_cursor);
+            if (hasMore) {
+                cursor = payload.next_cursor;
+            }
         }
 
-        const payload = await response.json();
-        const leads = Array.isArray(payload.leads) ? payload.leads : [];
-
-        if (leads.length > 0) {
-            const mergedCount = await upsertBatchToBigQuery(leads);
-            totalSynced += mergedCount;
-        }
-
-        hasMore = Boolean(payload.has_more) && Boolean(payload.next_cursor);
-        if (hasMore) {
-            cursor = payload.next_cursor;
-        }
+        console.log(`🕒 [BigQuery Sync Complete] Merged ${totalSynced} leads.`);
+        return { synced: totalSynced, last_cursor: cursor };
+    } finally {
+        isSyncing = false;
     }
-
-    console.log(`🕒 [BigQuery Sync Complete] Merged ${totalSynced} leads.`);
-    return { synced: totalSynced, last_cursor: cursor };
 }
 
 /**
- * ৪. লাইভ সার্ভার স্ট্যাটাস চেক
+ * 4. Service health check endpoint
  */
 app.get('/', (req, res) => {
     res.status(200).json({
@@ -164,15 +186,20 @@ app.get('/', (req, res) => {
         status: 'online',
         endpoints: {
             manual_sync: 'POST /sync/trigger',
-            realtime_webhook: 'POST /webhook'
+            realtime_webhook: 'POST /webhook',
+            overview_report: 'GET /api/reports/overview?days=30'
         }
     });
 });
 
 /**
- * ৫. Real-time Webhook Receiver (ইনস্ট্যান্ট পুশ সাপোর্টের জন্য)
+ * 5. Real-time HMAC-SHA256 verified webhook receiver
  */
 app.post('/webhook', async (req, res) => {
+    if (!WEBHOOK_SECRET) {
+        return res.status(500).json({ error: 'Server webhook secret not configured' });
+    }
+
     const signatureHeader = req.headers['x-ailgc-signature'] || '';
     const deliveryId = req.headers['x-ailgc-delivery'] || 'unknown';
 
@@ -215,9 +242,13 @@ app.post('/webhook', async (req, res) => {
 });
 
 /**
- * ৬. ম্যানুয়াল সিঙ্ক ট্রিগার এন্ডপয়েন্ট (টেস্টিং ও অন-ডিমান্ড ডেমোর জন্য)
+ * 6. On-demand manual sync trigger endpoint (secured via Bearer token)
  */
 app.post('/sync/trigger', async (req, res) => {
+    if (!WEBHOOK_SECRET) {
+        return res.status(500).json({ error: 'Server secret not configured' });
+    }
+
     const authHeader = req.headers['authorization'] || '';
     if (authHeader !== `Bearer ${WEBHOOK_SECRET}`) {
         return res.status(401).json({ error: 'Unauthorized trigger request' });
@@ -232,8 +263,94 @@ app.post('/sync/trigger', async (req, res) => {
     }
 });
 
-// প্রতি ঘণ্টার ০ মিনিটে অটোমেটিক সিঙ্ক চলবে
-cron.schedule('0 * * * *', async () => {
+/**
+ * 7. Reporting API endpoint for React Client Portal (KPIs, CPL, and ROAS)
+ */
+app.get('/api/reports/overview', async (req, res) => {
+    try {
+        const rawDays = parseInt(req.query.days, 10) || 30;
+        const days = Math.min(Math.max(rawDays, 1), 365);
+
+        const query = `
+            WITH spend_by_channel AS (
+                SELECT
+                    LOWER(TRIM(platform)) AS channel,
+                    SUM(impressions) AS total_impressions,
+                    SUM(clicks) AS total_clicks,
+                    ROUND(SUM(spend_amount), 2) AS total_spend
+                FROM \`${projectId}.${datasetId}.ad_spend\`
+                WHERE spend_date >= DATE_SUB(CURRENT_DATE(), INTERVAL @days DAY)
+                GROUP BY channel
+            ),
+            leads_by_channel AS (
+                SELECT
+                    COALESCE(NULLIF(LOWER(TRIM(utm_source)), ''), 'direct') AS channel,
+                    COUNT(lead_id) AS total_leads,
+                    COUNTIF(LOWER(status) = 'won') AS won_deals,
+                    ROUND(SUM(IF(LOWER(status) = 'won', COALESCE(budget, 0), 0)), 2) AS total_revenue
+                FROM \`${projectId}.${datasetId}.${tableId}\`
+                WHERE DATE(created_at) >= DATE_SUB(CURRENT_DATE(), INTERVAL @days DAY)
+                GROUP BY channel
+            )
+            SELECT
+                COALESCE(s.channel, l.channel) AS channel,
+                COALESCE(s.total_impressions, 0) AS impressions,
+                COALESCE(s.total_clicks, 0) AS clicks,
+                CAST(COALESCE(s.total_spend, 0) AS FLOAT64) AS ad_spend,
+                COALESCE(l.total_leads, 0) AS total_leads,
+                COALESCE(l.won_deals, 0) AS won_deals,
+                CAST(COALESCE(l.total_revenue, 0) AS FLOAT64) AS revenue,
+                CAST(ROUND(SAFE_DIVIDE(s.total_spend, l.total_leads), 2) AS FLOAT64) AS cpl,
+                CAST(ROUND(SAFE_DIVIDE(l.total_revenue, s.total_spend), 2) AS FLOAT64) AS roas
+            FROM spend_by_channel s
+            FULL OUTER JOIN leads_by_channel l
+                ON s.channel = l.channel
+            ORDER BY revenue DESC, ad_spend DESC
+        `;
+
+        const [rows] = await bigquery.query({
+            query,
+            params: { days }
+        });
+
+        const summary = rows.reduce(
+            (acc, row) => {
+                acc.total_spend += Number(row.ad_spend || 0);
+                acc.total_leads += Number(row.total_leads || 0);
+                acc.won_deals += Number(row.won_deals || 0);
+                acc.total_revenue += Number(row.revenue || 0);
+                return acc;
+            },
+            { total_spend: 0, total_leads: 0, won_deals: 0, total_revenue: 0 }
+        );
+
+        summary.total_spend = Number(summary.total_spend.toFixed(2));
+        summary.total_revenue = Number(summary.total_revenue.toFixed(2));
+        summary.overall_cpl = summary.total_leads > 0
+            ? Number((summary.total_spend / summary.total_leads).toFixed(2))
+            : 0;
+        summary.overall_roas = summary.total_spend > 0
+            ? Number((summary.total_revenue / summary.total_spend).toFixed(2))
+            : 0;
+
+        return res.status(200).json({
+            success: true,
+            period_days: days,
+            last_synced: new Date().toISOString(),
+            summary,
+            channels: rows
+        });
+    } catch (error) {
+        console.error('❌ [Report Overview Error]:', error.message || error);
+        return res.status(500).json({
+            success: false,
+            message: 'Failed to fetch analytics report from BigQuery'
+        });
+    }
+});
+
+// Scheduled incremental sync (currently set to run every 12 hours; adjust cron expression as needed)
+cron.schedule('0 */12 * * *', async () => {
     try {
         await syncLeadsFromWordPress();
     } catch (err) {
